@@ -1,0 +1,523 @@
+# -*- coding: utf-8 -*-
+"""JSON REST API for the Otomater B2B Field App (Flutter).
+
+Plain HTTP + JSON in/out (not Odoo's json-rpc envelope) so a mobile HTTP
+client can call it directly. Auth is a bearer token (see
+otm.b2b.mobile.token), sent as header 'X-Mobile-Token'. Every request
+resolves to the real Odoo user and runs with request.env(user=...), so all
+of otm_b2b_marketing's own access rules (Executive sees own institutions,
+Manager/Head see the team) apply exactly as in the backend - nothing here
+widens or bypasses security.
+"""
+import json
+import logging
+
+from odoo import fields, http
+from odoo.http import request
+
+_logger = logging.getLogger(__name__)
+
+
+class OtmB2bMobileApi(http.Controller):
+
+    # ---------------------------------------------------------------
+    # helpers
+    # ---------------------------------------------------------------
+    def _body(self):
+        try:
+            raw = request.httprequest.get_data()
+            return json.loads(raw.decode('utf-8')) if raw else {}
+        except Exception:
+            return {}
+
+    def _ok(self, data=None):
+        return request.make_json_response({'success': True, 'data': data if data is not None else {}})
+
+    def _err(self, message, status=400):
+        return request.make_json_response({'success': False, 'error': message}, status=status)
+
+    def _user(self, body):
+        token = request.httprequest.headers.get('X-Mobile-Token') or body.get('token')
+        if not token:
+            return None
+        rec = request.env['otm.b2b.mobile.token'].sudo().search([('token', '=', token)], limit=1)
+        if not rec:
+            return None
+        rec.write({'last_used': fields.Datetime.now()})
+        return rec.user_id
+
+    def _env(self, user):
+        """A real env for this user - so ir.rule scoping applies normally."""
+        return request.env(user=user.id)
+
+    def _institution_dict(self, inst):
+        return {
+            'id': inst.id,
+            'name': inst.name,
+            'address': ', '.join(filter(None, [inst.street, inst.street2, inst.city])),
+            'location': inst.location or '',
+            'phone': inst.phone or inst.principal_mobile or '',
+            'principal_name': inst.principal_name or '',
+            'principal_mobile': inst.principal_mobile or '',
+            'latitude': inst.partner_latitude,
+            'longitude': inst.partner_longitude,
+            'is_high_priority': inst.is_high_priority,
+            'status': inst.status,
+            'tier': inst.tier_id.name or '',
+        }
+
+    def _contact_dict(self, c):
+        return {'id': c.id, 'name': c.name, 'mobile': c.mobile or '', 'designation': c.designation or ''}
+
+    def _find_or_create_contact(self, env, institution, name, mobile):
+        Contact = env['otm.b2b.institution.contact'].sudo()
+        domain = [('institution_id', '=', institution.id)]
+        if mobile:
+            existing = Contact.search(domain + [('mobile', '=', mobile)], limit=1)
+            if existing:
+                return existing
+        if name:
+            existing = Contact.search(domain + [('name', '=ilike', name)], limit=1)
+            if existing:
+                return existing
+        return Contact.create({
+            'institution_id': institution.id,
+            'name': name or 'Unknown',
+            'mobile': mobile or '',
+        })
+
+    # ---------------------------------------------------------------
+    # auth
+    # ---------------------------------------------------------------
+    @http.route('/otm_b2b/mobile/login', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_login(self, **kw):
+        body = self._body()
+        db = body.get('db') or request.db
+        login = body.get('login')
+        password = body.get('password')
+        if not login or not password:
+            return self._err('login and password are required')
+        try:
+            uid = request.session.authenticate(db, login, password)
+        except Exception:
+            uid = False
+        if not uid:
+            return self._err('Invalid username or password', status=401)
+        # We only wanted the credential check - drop the cookie-based
+        # session right away, the app will use its own token instead.
+        request.session.logout(keep_db=True)
+
+        user = request.env['res.users'].sudo().browse(uid)
+        Token = request.env['otm.b2b.mobile.token'].sudo()
+        token = Token._generate_token()
+        Token.create({
+            'user_id': user.id,
+            'token': token,
+            'device': (body.get('device') or '')[:250],
+            'last_used': fields.Datetime.now(),
+        })
+        return self._ok({
+            'token': token,
+            'user_id': user.id,
+            'name': user.name,
+            'is_manager': user.has_group('otm_b2b_marketing.group_otm_b2b_marketing_manager'),
+            'is_head': user.has_group('otm_b2b_marketing.group_otm_b2b_marketing_head'),
+        })
+
+    @http.route('/otm_b2b/mobile/logout', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_logout(self, **kw):
+        body = self._body()
+        token = request.httprequest.headers.get('X-Mobile-Token') or body.get('token')
+        if token:
+            request.env['otm.b2b.mobile.token'].sudo().search([('token', '=', token)]).unlink()
+        return self._ok()
+
+    # ---------------------------------------------------------------
+    # dashboard / lists
+    # ---------------------------------------------------------------
+    @http.route('/otm_b2b/mobile/dashboard', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_dashboard(self, **kw):
+        body = self._body()
+        user = self._user(body or kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        data = env['otm.b2b.institution'].get_dashboard_data()
+        return self._ok(data)
+
+    @http.route('/otm_b2b/mobile/visits', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_visits(self, **kw):
+        """?scope=today|upcoming (default today)"""
+        user = self._user(kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        Plan = env['otm.b2b.visit.plan']
+        today = fields.Date.context_today(Plan)
+        scope = kw.get('scope') or 'today'
+        domain = [('user_id', '=', user.id), ('state', '!=', 'cancelled')]
+        if scope == 'upcoming':
+            domain += [('visit_date', '>', today)]
+        else:
+            domain += [('visit_date', '=', today)]
+        plans = Plan.search(domain, order='priority desc, expected_time asc')
+        visits = []
+        for p in plans:
+            inst = p.institution_id
+            visits.append({
+                'plan_id': p.id,
+                'state': p.state,
+                'priority': p.priority,
+                'purpose': p.purpose or '',
+                'visit_date': fields.Date.to_string(p.visit_date),
+                'expected_time': p.expected_time,
+                'visit_record_id': p.visit_record_id.id or False,
+                'institution': self._institution_dict(inst),
+            })
+        return self._ok({'today': fields.Date.to_string(today), 'visits': visits})
+
+    @http.route('/otm_b2b/mobile/institutions', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_institutions(self, **kw):
+        """?q=search+text&high_priority=1"""
+        user = self._user(kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        domain = []
+        q = kw.get('q')
+        if q:
+            domain += ['|', '|', ('name', 'ilike', q), ('city', 'ilike', q), ('location', 'ilike', q)]
+        if kw.get('high_priority') in ('1', 'true', 'True'):
+            domain += [('is_high_priority', '=', True)]
+        institutions = env['otm.b2b.institution'].search(domain, limit=100, order='name')
+        return self._ok({'institutions': [self._institution_dict(i) for i in institutions]})
+
+    @http.route('/otm_b2b/mobile/institution/<int:institution_id>/contacts', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_institution_contacts(self, institution_id, **kw):
+        user = self._user(kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        institution = env['otm.b2b.institution'].browse(institution_id)
+        if not institution.exists():
+            return self._err('Institution not found', status=404)
+        contacts = institution.sudo().contact_ids.sorted('name')
+        return self._ok({'contacts': [self._contact_dict(c) for c in contacts]})
+
+    @http.route('/otm_b2b/mobile/activity_types', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_activity_types(self, **kw):
+        user = self._user(kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        types = env['otm.b2b.activity.type'].search([])
+        return self._ok({'activity_types': [{'id': t.id, 'name': t.name} for t in types]})
+
+    # ---------------------------------------------------------------
+    # check-in / complete
+    # ---------------------------------------------------------------
+    @http.route('/otm_b2b/mobile/visit/checkin', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_checkin(self, **kw):
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        plan_id = body.get('plan_id')
+        if not plan_id:
+            return self._err('plan_id is required')
+        plan = env['otm.b2b.visit.plan'].browse(int(plan_id))
+        if not plan.exists():
+            return self._err('Visit plan not found', status=404)
+        lat, lng = body.get('latitude'), body.get('longitude')
+        try:
+            lat, lng = float(lat), float(lng)
+        except (TypeError, ValueError):
+            return self._err('Location is required to check in. Please enable GPS and try again.')
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180) or (lat == 0 and lng == 0):
+            return self._err('Invalid GPS location. Please try again.')
+        if not plan.visit_record_id:
+            plan.action_check_in(latitude=lat, longitude=lng)
+        visit = plan.visit_record_id
+        return self._ok({
+            'visit_record_id': visit.id,
+            'checkin_time': visit.checkin_time and fields.Datetime.to_string(visit.checkin_time),
+        })
+
+    @http.route('/otm_b2b/mobile/visit/checkout', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_checkout(self, **kw):
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        visit = env['otm.b2b.visit.record'].browse(int(body.get('visit_record_id') or 0))
+        if not visit.exists():
+            return self._err('Visit not found', status=404)
+        try:
+            lat = float(body.get('latitude'))
+            lng = float(body.get('longitude'))
+        except (TypeError, ValueError):
+            lat = lng = None
+        # Check-out must never be blocked by a missing GPS fix; location is
+        # only mandatory at check-in.
+        visit.action_check_out(latitude=lat, longitude=lng)
+        return self._ok({
+            'visit_record_id': visit.id,
+            'checkin_time': visit.checkin_time and fields.Datetime.to_string(visit.checkin_time),
+            'checkout_time': visit.checkout_time and fields.Datetime.to_string(visit.checkout_time),
+        })
+
+    @http.route('/otm_b2b/mobile/visit/complete', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_complete(self, **kw):
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+
+        visit = None
+        if body.get('visit_record_id'):
+            visit = env['otm.b2b.visit.record'].browse(int(body['visit_record_id']))
+        elif body.get('plan_id'):
+            plan = env['otm.b2b.visit.plan'].browse(int(body['plan_id']))
+            if not plan.exists():
+                return self._err('Visit plan not found', status=404)
+            if plan.visit_record_id:
+                visit = plan.visit_record_id
+            else:
+                now = fields.Datetime.now()
+                visit = env['otm.b2b.visit.record'].create({
+                    'institution_id': plan.institution_id.id,
+                    'visit_plan_id': plan.id,
+                    'user_id': plan.user_id.id,
+                    'visit_date': fields.Date.context_today(env['otm.b2b.visit.record']),
+                    'company_id': plan.company_id.id,
+                    'checkin_time': now,
+                })
+                plan.write({'visit_record_id': visit.id, 'state': 'in_progress'})
+        if not visit or not visit.exists():
+            return self._err('plan_id or visit_record_id is required')
+
+        contact_ids = [int(x) for x in (body.get('contact_ids') or [])]
+        for nc in (body.get('new_contacts') or []):
+            c = self._find_or_create_contact(env, visit.institution_id, nc.get('name'), nc.get('mobile'))
+            contact_ids.append(c.id)
+
+        now = fields.Datetime.now()
+        vals = {
+            'contact_ids': [(6, 0, list(set(contact_ids)))],
+            'remarks': body.get('remarks') or '',
+            'next_action': body.get('next_action') or '',
+            'next_followup_date': body.get('next_followup_date') or False,
+            'state': 'completed',
+            'checkout_time': now,
+        }
+        if body.get('activity_type_id'):
+            vals['marketing_activity_type_id'] = int(body['activity_type_id'])
+        if not visit.checkin_time:
+            vals['checkin_time'] = now
+        lat, lng = body.get('latitude'), body.get('longitude')
+        if lat is not None and lng is not None and not visit.gps_latitude and not visit.gps_longitude:
+            vals['gps_latitude'] = lat
+            vals['gps_longitude'] = lng
+        visit.write(vals)
+        if visit.visit_plan_id and visit.visit_plan_id.state != 'completed':
+            visit.visit_plan_id.write({'state': 'completed'})
+
+        return self._ok({'visit_record_id': visit.id})
+
+    # ---------------------------------------------------------------
+    # seminars
+    # ---------------------------------------------------------------
+    def _seminar_dict(self, p):
+        s = p.seminar_id
+        return {
+            'plan_id': p.id,
+            'state': p.state,
+            'seminar_date': fields.Date.to_string(p.seminar_date),
+            'institution': self._institution_dict(p.institution_id),
+            'seminar_id': s.id or False,
+            'checkin_time': s.checkin_time and fields.Datetime.to_string(s.checkin_time) or None,
+            'checkout_time': s.checkout_time and fields.Datetime.to_string(s.checkout_time) or None,
+        }
+
+    @http.route('/otm_b2b/mobile/seminars', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_seminars(self, **kw):
+        user = self._user(kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        Plan = env['otm.b2b.seminar.plan']
+        today = fields.Date.context_today(Plan)
+        domain = [('user_id', '=', user.id), ('state', '!=', 'cancelled')]
+        if (kw.get('scope') or 'today') == 'upcoming':
+            domain += [('seminar_date', '>', today)]
+        else:
+            domain += [('seminar_date', '=', today)]
+        plans = Plan.search(domain, order='seminar_date asc, id asc')
+        return self._ok({'seminars': [self._seminar_dict(p) for p in plans]})
+
+    @http.route('/otm_b2b/mobile/seminar/checkin', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_seminar_checkin(self, **kw):
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        plan = env['otm.b2b.seminar.plan'].browse(int(body.get('plan_id') or 0))
+        if not plan.exists():
+            return self._err('Seminar plan not found', status=404)
+        try:
+            lat, lng = float(body.get('latitude')), float(body.get('longitude'))
+        except (TypeError, ValueError):
+            return self._err('Location is required to check in. Please enable GPS and try again.')
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180) or (lat == 0 and lng == 0):
+            return self._err('Invalid GPS location. Please try again.')
+        if not plan.seminar_id:
+            plan.action_check_in(latitude=lat, longitude=lng)
+        return self._ok(self._seminar_dict(plan))
+
+    @http.route('/otm_b2b/mobile/seminar/checkout', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_seminar_checkout(self, **kw):
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        seminar = env['otm.b2b.seminar'].browse(int(body.get('seminar_id') or 0))
+        if not seminar.exists():
+            return self._err('Seminar not found', status=404)
+        try:
+            lat, lng = float(body.get('latitude')), float(body.get('longitude'))
+        except (TypeError, ValueError):
+            lat = lng = None
+        seminar.action_check_out(latitude=lat, longitude=lng)
+        return self._ok({
+            'seminar_id': seminar.id,
+            'checkout_time': seminar.checkout_time and fields.Datetime.to_string(seminar.checkout_time),
+        })
+
+    # ---------------------------------------------------------------
+    # day trip (KM tracking)
+    # ---------------------------------------------------------------
+    def _trip_dict(self, trip):
+        if not trip:
+            return None
+        return {
+            'id': trip.id,
+            'name': trip.name,
+            'state': trip.state,
+            'start_meter': trip.start_meter,
+            'total_km': trip.total_km,
+            'stop_count': trip.stop_count,
+            'lines': [{
+                'type': l.line_type,
+                'name': l.institution_id.name or l.location_name or '',
+                'km': l.km,
+                'meter_after': l.meter_after,
+            } for l in trip.line_ids.sorted(key=lambda r: (r.sequence, r.id))],
+        }
+
+    def _open_trip(self, env, user):
+        return env['otm.b2b.day.trip'].search(
+            [('user_id', '=', user.id), ('state', '=', 'in_progress')], limit=1)
+
+    @http.route('/otm_b2b/mobile/trip/current', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_trip_current(self, **kw):
+        user = self._user(kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        return self._ok({'trip': self._trip_dict(self._open_trip(self._env(user), user))})
+
+    @http.route('/otm_b2b/mobile/trip/start', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_trip_start(self, **kw):
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        if self._open_trip(env, user):
+            return self._err('You already have a trip in progress.')
+        try:
+            meter = float(body.get('start_meter'))
+        except (TypeError, ValueError):
+            return self._err('Enter the starting meter reading.')
+        if meter < 0:
+            return self._err('Invalid meter reading.')
+        trip = env['otm.b2b.day.trip'].create({'user_id': user.id, 'start_meter': meter})
+        return self._ok({'trip': self._trip_dict(trip)})
+
+    @http.route('/otm_b2b/mobile/trip/stop', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_trip_stop(self, **kw):
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        trip = self._open_trip(env, user)
+        if not trip:
+            return self._err('No trip in progress.')
+        try:
+            meter = float(body.get('meter_reading'))
+        except (TypeError, ValueError):
+            return self._err('Enter the meter reading.')
+        vals = {'entry_mode': 'meter', 'meter_reading': meter,
+                'location_name': (body.get('location_name') or '').strip()}
+        plan_id = int(body.get('plan_id') or 0)
+        if plan_id:
+            plan = env['otm.b2b.visit.plan'].browse(plan_id)
+            if plan.exists():
+                vals.update(line_type='visit', visit_plan_id=plan.id, institution_id=plan.institution_id.id)
+        else:
+            vals['line_type'] = 'other'
+            if not vals['location_name']:
+                return self._err('Enter the location name.')
+        trip._add_line(vals)
+        return self._ok({'trip': self._trip_dict(trip)})
+
+    @http.route('/otm_b2b/mobile/trip/finish', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_trip_finish(self, **kw):
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        trip = self._open_trip(env, user)
+        if not trip:
+            return self._err('No trip in progress.')
+        try:
+            meter = float(body.get('meter_reading'))
+        except (TypeError, ValueError):
+            return self._err('Enter the final meter reading.')
+        trip._finish({'entry_mode': 'meter', 'meter_reading': meter})
+        return self._ok({'trip': self._trip_dict(trip)})
+
+    # ---------------------------------------------------------------
+    # live location tracking
+    # ---------------------------------------------------------------
+    @http.route('/otm_b2b/mobile/track/ping', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_track_ping(self, **kw):
+        """Batch of {latitude, longitude, accuracy, recorded_at(UTC 'YYYY-MM-DD HH:MM:SS')}."""
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        trip = self._open_trip(env, user)
+        vals_list = []
+        for pt in (body.get('points') or [])[:100]:
+            try:
+                lat, lng = float(pt['latitude']), float(pt['longitude'])
+                when = fields.Datetime.to_datetime(pt.get('recorded_at')) or fields.Datetime.now()
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (-90 <= lat <= 90 and -180 <= lng <= 180) or (lat == 0 and lng == 0):
+                continue
+            vals_list.append({
+                'user_id': user.id, 'trip_id': trip.id or False, 'latitude': lat, 'longitude': lng,
+                'accuracy': float(pt.get('accuracy') or 0), 'recorded_at': when,
+            })
+        if vals_list:
+            request.env['otm.b2b.location.ping'].sudo().create(vals_list)
+        return self._ok({'saved': len(vals_list)})

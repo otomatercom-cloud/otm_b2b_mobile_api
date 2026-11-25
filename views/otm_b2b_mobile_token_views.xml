@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="view_otm_b2b_mobile_token_list" model="ir.ui.view">
+        <field name="name">otm.b2b.mobile.token.list</field>
+        <field name="model">otm.b2b.mobile.token</field>
+        <field name="arch" type="xml">
+            <list string="Mobile App Sessions" delete="1" create="0" edit="0">
+                <field name="user_id"/>
+                <field name="device"/>
+                <field name="create_date" string="Logged In"/>
+                <field name="last_used"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="action_otm_b2b_mobile_token" model="ir.actions.act_window">
+        <field name="name">Mobile App Sessions</field>
+        <field name="res_model">otm.b2b.mobile.token</field>
+        <field name="view_mode">list</field>
+        <field name="help">Every row is a phone logged in to the Otomater B2B Field App. Delete a row to sign that device out immediately (e.g. a lost phone).</field>
+    </record>
+
+    <menuitem id="menu_otm_b2b_mobile_token" name="Mobile App Sessions"
+              parent="otm_b2b_marketing.menu_otm_b2b_configuration"
+              action="action_otm_b2b_mobile_token"
+              groups="otm_b2b_marketing.group_otm_b2b_marketing_head"
+              sequence="98"/>
+
+</odoo>

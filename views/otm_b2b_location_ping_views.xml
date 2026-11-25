@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_otm_b2b_location_ping_list" model="ir.ui.view">
+        <field name="name">otm.b2b.location.ping.list</field>
+        <field name="model">otm.b2b.location.ping</field>
+        <field name="arch" type="xml">
+            <list string="Live Location Trail" create="0" edit="0">
+                <field name="recorded_at"/>
+                <field name="user_id"/>
+                <field name="trip_id"/>
+                <field name="latitude"/>
+                <field name="longitude"/>
+                <field name="accuracy"/>
+                <field name="map_url" widget="url" text="Open Map"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_otm_b2b_location_ping_search" model="ir.ui.view">
+        <field name="name">otm.b2b.location.ping.search</field>
+        <field name="model">otm.b2b.location.ping</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="user_id"/>
+                <field name="trip_id"/>
+                <filter string="Today" name="today"
+                        domain="[('recorded_at', '&gt;=', context_today().strftime('%Y-%m-%d 00:00:00'))]"/>
+                <group>
+                    <filter string="Executive" name="by_user" context="{'group_by': 'user_id'}"/>
+                    <filter string="Trip" name="by_trip" context="{'group_by': 'trip_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_otm_b2b_location_ping" model="ir.actions.act_window">
+        <field name="name">Live Location Trail</field>
+        <field name="res_model">otm.b2b.location.ping</field>
+        <field name="view_mode">list</field>
+        <field name="context">{'search_default_today': 1, 'search_default_by_user': 1}</field>
+    </record>
+
+    <menuitem id="menu_otm_b2b_location_ping" name="Live Location Trail"
+              parent="otm_b2b_marketing.menu_otm_b2b_configuration"
+              action="action_otm_b2b_location_ping"
+              groups="otm_b2b_marketing.group_otm_b2b_marketing_manager"
+              sequence="97"/>
+</odoo>

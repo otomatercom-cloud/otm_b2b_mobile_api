@@ -1,0 +1,5 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_otm_b2b_mobile_token_none,otm.b2b.mobile.token.none,model_otm_b2b_mobile_token,,0,0,0,0
+access_otm_b2b_mobile_token_head,otm.b2b.mobile.token.head,model_otm_b2b_mobile_token,otm_b2b_marketing.group_otm_b2b_marketing_head,1,0,0,1
+access_otm_b2b_location_ping_manager,otm.b2b.location.ping.manager,model_otm_b2b_location_ping,otm_b2b_marketing.group_otm_b2b_marketing_manager,1,0,0,0
+access_otm_b2b_location_ping_head,otm.b2b.location.ping.head,model_otm_b2b_location_ping,otm_b2b_marketing.group_otm_b2b_marketing_head,1,0,0,1

@@ -98,18 +98,8 @@ class OtmB2bMobileApi(http.Controller):
     def mobile_login(self, **kw):
         body = self._body()
         # Never trust a client-supplied database: always use this server's own.
-        db = request.db
-        if not db:
-            # Multi-DB server without dbfilter: accept the app's baked-in DB
-            # name, but only if it is a real database on this server.
-            cand = body.get('db')
-            try:
-                if cand and cand in http.db_list(force=True):
-                    db = cand
-            except Exception:
-                db = None
-            if not db:
-                return self._err('Server database is not configured. Contact admin.', status=500)
+        if not request.db:
+            return self._err('Server database is not configured. Set db_name/dbfilter in odoo.conf.', status=500)
         login = body.get('login')
         password = body.get('password')
         if not login or not password:
@@ -119,10 +109,24 @@ class OtmB2bMobileApi(http.Controller):
         fails = [t for t in _LOGIN_FAILS.get(key, []) if now - t < _WINDOW]
         if len(fails) >= _MAX_FAILS:
             return self._err('Too many failed attempts. Try again in 15 minutes.', status=429)
+        uid = False
+        mfa_blocked = False
         try:
-            uid = request.session.authenticate(db, login, password)
-        except Exception:
+            # Odoo 19: credential dict, checked on res.users directly (no
+            # cookie session is created at all).
+            env0 = request.env(user=None, su=False)
+            auth_info = env0['res.users'].authenticate(
+                {'type': 'password', 'login': login, 'password': password},
+                {'interactive': False, 'REMOTE_ADDR': request.httprequest.remote_addr})
+            uid = auth_info['uid']
+            if auth_info.get('mfa') != 'skip' and env0['res.users'].browse(uid)._mfa_url():
+                mfa_blocked = True
+        except Exception as e:
+            if e.__class__.__name__ != 'AccessDenied':
+                _logger.exception('Mobile login error')
             uid = False
+        if mfa_blocked:
+            return self._err('This account uses two-factor login, which the app does not support.', status=403)
         if not uid:
             fails.append(now)
             _LOGIN_FAILS[key] = fails
@@ -131,11 +135,7 @@ class OtmB2bMobileApi(http.Controller):
         # Only B2B Marketing users may get a token (no portal/other users).
         _u = request.env['res.users'].sudo().browse(uid)
         if not _u.has_group('otm_b2b_marketing.group_otm_b2b_marketing_executive'):
-            request.session.logout(keep_db=True)
             return self._err('This account has no access to B2B Marketing.', status=403)
-        # We only wanted the credential check - drop the cookie-based
-        # session right away, the app will use its own token instead.
-        request.session.logout(keep_db=True)
 
         user = request.env['res.users'].sudo().browse(uid)
         Token = request.env['otm.b2b.mobile.token'].sudo()

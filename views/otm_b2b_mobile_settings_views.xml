@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_otm_b2b_mobile_settings_wizard_form" model="ir.ui.view">
+        <field name="name">otm.b2b.mobile.settings.wizard.form</field>
+        <field name="model">otm.b2b.mobile.settings.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Mobile App Settings">
+                <group string="Check-out Rules">
+                    <field name="min_visit_minutes"/>
+                    <field name="min_seminar_minutes"/>
+                </group>
+                <p class="text-muted">
+                    Applies to the B2B Field App. The executive's Check Out button stays locked
+                    until this many minutes after check-in. Set 0 to remove the limit.
+                </p>
+                <footer>
+                    <button string="Save" name="action_save" type="object" class="btn-primary" data-hotkey="q"/>
+                    <button string="Cancel" special="cancel" data-hotkey="x"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+
+    <record id="action_otm_b2b_mobile_settings_wizard" model="ir.actions.act_window">
+        <field name="name">Mobile App Settings</field>
+        <field name="res_model">otm.b2b.mobile.settings.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+
+    <menuitem id="menu_otm_b2b_mobile_settings" name="Mobile App Settings"
+              parent="otm_b2b_marketing.menu_otm_b2b_configuration"
+              action="action_otm_b2b_mobile_settings_wizard" sequence="96"
+              groups="otm_b2b_marketing.group_otm_b2b_marketing_head"/>
+</odoo>

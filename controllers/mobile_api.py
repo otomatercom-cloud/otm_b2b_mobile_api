@@ -307,8 +307,11 @@ class OtmB2bMobileApi(http.Controller):
             return self._err('Location is required to check in. Please enable GPS and try again.')
         if not (-90 <= lat <= 90 and -180 <= lng <= 180) or (lat == 0 and lng == 0):
             return self._err('Invalid GPS location. Please try again.')
+        purpose = body.get('visit_purpose')
+        if purpose not in ('visit', 'seminar'):
+            return self._err('Select the purpose: Visit or Seminar.')
         if not plan.visit_record_id:
-            plan.action_check_in(latitude=lat, longitude=lng)
+            plan.action_check_in(latitude=lat, longitude=lng, visit_purpose=purpose)
         visit = plan.visit_record_id
         return self._ok({
             'visit_record_id': visit.id,

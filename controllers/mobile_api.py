@@ -207,6 +207,10 @@ class OtmB2bMobileApi(http.Controller):
                 'visit_date': fields.Date.to_string(p.visit_date),
                 'expected_time': p.expected_time,
                 'visit_record_id': p.visit_record_id.id or False,
+                'visit_purpose': p.visit_record_id.visit_purpose or '',
+                'checkin_time': p.visit_record_id.checkin_time and fields.Datetime.to_string(p.visit_record_id.checkin_time) or None,
+                'checkout_time': p.visit_record_id.checkout_time and fields.Datetime.to_string(p.visit_record_id.checkout_time) or None,
+                'min_checkout_minutes': self._min_minutes(p.visit_record_id.visit_purpose or 'visit'),
                 'institution': self._institution_dict(inst),
             })
         return self._ok({'today': fields.Date.to_string(today), 'visits': visits})
@@ -310,12 +314,18 @@ class OtmB2bMobileApi(http.Controller):
         purpose = body.get('visit_purpose')
         if purpose not in ('visit', 'seminar'):
             return self._err('Select the purpose: Visit or Seminar.')
+        photo = self._decode_photo(body.get('photo'))
+        if not photo:
+            return self._err('A live check-in photo is required.')
         if not plan.visit_record_id:
             plan.action_check_in(latitude=lat, longitude=lng, visit_purpose=purpose)
+            plan.visit_record_id.write({'checkin_photo': photo})
         visit = plan.visit_record_id
         return self._ok({
             'visit_record_id': visit.id,
+            'visit_purpose': visit.visit_purpose or purpose,
             'checkin_time': visit.checkin_time and fields.Datetime.to_string(visit.checkin_time),
+            'min_checkout_minutes': self._min_minutes(visit.visit_purpose or purpose),
         })
 
     @http.route('/otm_b2b/mobile/visit/checkout', type='http', auth='public', methods=['POST'], csrf=False)
@@ -333,6 +343,11 @@ class OtmB2bMobileApi(http.Controller):
             lng = float(body.get('longitude'))
         except (TypeError, ValueError):
             lat = lng = None
+        if not visit.checkout_time:
+            minutes = self._min_minutes(visit.visit_purpose or 'visit')
+            left = self._too_early(visit.checkin_time, minutes)
+            if left:
+                return self._err('Check-out is allowed after %d minutes. %d minute(s) left.' % (minutes, left))
         # Check-out must never be blocked by a missing GPS fix; location is
         # only mandatory at check-in.
         visit.action_check_out(latitude=lat, longitude=lng)
@@ -404,6 +419,38 @@ class OtmB2bMobileApi(http.Controller):
     # ---------------------------------------------------------------
     # seminars
     # ---------------------------------------------------------------
+    @staticmethod
+    def _min_minutes(kind):
+        ICP = request.env['ir.config_parameter'].sudo()
+        key, default = {'seminar': ('otm_b2b.min_seminar_minutes', 30)}.get(
+            kind, ('otm_b2b.min_visit_minutes', 15))
+        try:
+            return int(ICP.get_param(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _too_early(checkin_time, minutes):
+        """Return remaining whole minutes (ceil) if check-out is too early, else 0."""
+        if not checkin_time or minutes <= 0:
+            return 0
+        elapsed = (fields.Datetime.now() - checkin_time).total_seconds()
+        remaining = minutes * 60 - elapsed
+        return int(-(-remaining // 60)) if remaining > 0 else 0
+
+    @staticmethod
+    def _decode_photo(b64):
+        import base64
+        if not b64 or not isinstance(b64, str):
+            return None
+        try:
+            raw = base64.b64decode(b64.split(',')[-1], validate=False)
+        except Exception:
+            return None
+        if len(raw) < 1000 or len(raw) > 8 * 1024 * 1024:
+            return None
+        return base64.b64encode(raw)
+
     def _seminar_dict(self, p):
         s = p.seminar_id
         return {
@@ -414,6 +461,7 @@ class OtmB2bMobileApi(http.Controller):
             'seminar_id': s.id or False,
             'checkin_time': s.checkin_time and fields.Datetime.to_string(s.checkin_time) or None,
             'checkout_time': s.checkout_time and fields.Datetime.to_string(s.checkout_time) or None,
+            'min_checkout_minutes': self._min_minutes('seminar'),
         }
 
     @http.route('/otm_b2b/mobile/seminars', type='http', auth='public', methods=['GET'], csrf=False)
@@ -448,8 +496,12 @@ class OtmB2bMobileApi(http.Controller):
             return self._err('Location is required to check in. Please enable GPS and try again.')
         if not (-90 <= lat <= 90 and -180 <= lng <= 180) or (lat == 0 and lng == 0):
             return self._err('Invalid GPS location. Please try again.')
+        photo = self._decode_photo(body.get('photo'))
+        if not photo:
+            return self._err('A live check-in photo is required.')
         if not plan.seminar_id:
             plan.action_check_in(latitude=lat, longitude=lng)
+            plan.seminar_id.write({'checkin_photo': photo})
         return self._ok(self._seminar_dict(plan))
 
     @http.route('/otm_b2b/mobile/seminar/checkout', type='http', auth='public', methods=['POST'], csrf=False)
@@ -466,6 +518,11 @@ class OtmB2bMobileApi(http.Controller):
             lat, lng = float(body.get('latitude')), float(body.get('longitude'))
         except (TypeError, ValueError):
             lat = lng = None
+        if not seminar.checkout_time:
+            minutes = self._min_minutes('seminar')
+            left = self._too_early(seminar.checkin_time, minutes)
+            if left:
+                return self._err('Check-out is allowed after %d minutes. %d minute(s) left.' % (minutes, left))
         seminar.action_check_out(latitude=lat, longitude=lng)
         return self._ok({
             'seminar_id': seminar.id,

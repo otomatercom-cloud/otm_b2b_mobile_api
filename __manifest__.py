@@ -1,6 +1,6 @@
 {
     'name': 'Otomater B2B Marketing - Mobile API',
-    'version': '19.0.1.1.4',
+    'version': '19.0.1.1.5',
     'category': 'Productivity',
     'summary': 'REST/JSON API used by the Otomater B2B Field App (Flutter, Android & iOS)',
     'description': """

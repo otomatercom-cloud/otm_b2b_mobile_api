@@ -177,7 +177,7 @@ class OtmB2bMobileApi(http.Controller):
 
     @http.route('/otm_b2b/mobile/visits', type='http', auth='public', methods=['GET'], csrf=False)
     def mobile_visits(self, **kw):
-        """?scope=today|upcoming (default today)"""
+        """?scope=today|upcoming|completed (default today)"""
         user = self._user(kw)
         if not user:
             return self._err('Invalid or expired token', status=401)
@@ -186,11 +186,16 @@ class OtmB2bMobileApi(http.Controller):
         today = fields.Date.context_today(Plan)
         scope = kw.get('scope') or 'today'
         domain = [('user_id', '=', user.id), ('state', '!=', 'cancelled')]
+        order = 'priority desc, expected_time asc'
         if scope == 'upcoming':
-            domain += [('visit_date', '>', today)]
+            domain += [('visit_date', '>', today), ('state', '!=', 'completed')]
+        elif scope == 'completed':
+            domain += [('state', '=', 'completed'),
+                       ('visit_date', '>=', fields.Date.subtract(today, days=30))]
+            order = 'visit_date desc, id desc'
         else:
-            domain += [('visit_date', '=', today)]
-        plans = Plan.search(domain, order='priority desc, expected_time asc')
+            domain += [('visit_date', '=', today), ('state', '!=', 'completed')]
+        plans = Plan.search(domain, order=order)
         visits = []
         for p in plans:
             inst = p.institution_id

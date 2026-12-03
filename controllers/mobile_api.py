@@ -246,6 +246,42 @@ class OtmB2bMobileApi(http.Controller):
     # ---------------------------------------------------------------
     # check-in / complete
     # ---------------------------------------------------------------
+    @http.route('/otm_b2b/mobile/visit/plan', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_visit_plan(self, **kw):
+        """Create + confirm a visit plan for the logged-in user. Confirming
+        fires the same Telegram 'visit planned' notification as the backend."""
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        inst = env['otm.b2b.institution'].browse(int(body.get('institution_id') or 0))
+        if not inst.exists():
+            return self._err('Select an institution.')
+        try:
+            vdate = fields.Date.to_date(body.get('visit_date'))
+        except Exception:
+            vdate = None
+        if not vdate:
+            return self._err('Select the visit date.')
+        if vdate < fields.Date.context_today(env['otm.b2b.visit.plan']):
+            return self._err('Visit date cannot be in the past.')
+        priority = body.get('priority') if body.get('priority') in ('low', 'medium', 'high') else 'medium'
+        try:
+            t = float(body.get('expected_time') or 0)
+        except (TypeError, ValueError):
+            t = 0.0
+        plan = env['otm.b2b.visit.plan'].create({
+            'institution_id': inst.id,
+            'user_id': user.id,
+            'visit_date': vdate,
+            'expected_time': t if 0 <= t < 24 else 0.0,
+            'purpose': (body.get('purpose') or '')[:250],
+            'priority': priority,
+        })
+        plan.action_confirm_plan()
+        return self._ok({'plan_id': plan.id, 'state': plan.state})
+
     @http.route('/otm_b2b/mobile/visit/checkin', type='http', auth='public', methods=['POST'], csrf=False)
     def mobile_checkin(self, **kw):
         body = self._body()

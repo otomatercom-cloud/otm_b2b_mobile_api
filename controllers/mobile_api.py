@@ -561,6 +561,9 @@ class OtmB2bMobileApi(http.Controller):
             'name': trip.name,
             'state': trip.state,
             'start_meter': trip.start_meter,
+            'end_meter': trip.end_meter,
+            'checkout_km_on': trip._km_flag('otm_b2b_marketing.enable_checkout_km_entry'),
+            'manual_km_on': trip._km_flag('otm_b2b_marketing.allow_manual_km'),
             'total_km': trip.total_km,
             'stop_count': trip.stop_count,
             'lines': [{

@@ -351,11 +351,32 @@ class OtmB2bMobileApi(http.Controller):
         # Check-out must never be blocked by a missing GPS fix; location is
         # only mandatory at check-in.
         visit.action_check_out(latitude=lat, longitude=lng)
-        return self._ok({
+        km_info = {}
+        try:
+            # Also record the college check-out on the executive's open day
+            # trip (audit log + optional KM) so Odoo shows it. Never blocks.
+            with env.cr.savepoint():
+                trip = self._open_trip(env, user)
+                plan = visit.visit_plan_id
+                if trip and plan:
+                    def _f(key):
+                        try:
+                            return float(body.get(key))
+                        except (TypeError, ValueError):
+                            return None
+                    mode = 'km' if body.get('entry_mode') == 'km' else 'meter'
+                    res = trip._college_checkout(
+                        plan, client_uuid=(str(body.get('client_uuid') or '')[:64] or None),
+                        latitude=lat, longitude=lng, accuracy=_f('accuracy'), source='mobile_app',
+                        submitter=user, entry_mode=mode, meter_reading=_f('meter_reading'), manual_km=_f('manual_km'))
+                    km_info = {'trip_id': trip.id, 'km_saved': res.get('km_saved'), 'km_error': res.get('km_error')}
+        except Exception:
+            _logger.exception('otm_b2b_mobile_api: trip check-out log failed')
+        return self._ok(dict(km_info, **{
             'visit_record_id': visit.id,
             'checkin_time': visit.checkin_time and fields.Datetime.to_string(visit.checkin_time),
             'checkout_time': visit.checkout_time and fields.Datetime.to_string(visit.checkout_time),
-        })
+        }))
 
     @http.route('/otm_b2b/mobile/visit/complete', type='http', auth='public', methods=['POST'], csrf=False)
     def mobile_complete(self, **kw):

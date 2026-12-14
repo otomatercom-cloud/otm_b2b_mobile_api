@@ -583,7 +583,10 @@ class OtmB2bMobileApi(http.Controller):
         user = self._user(kw)
         if not user:
             return self._err('Invalid or expired token', status=401)
-        return self._ok({'trip': self._trip_dict(self._open_trip(self._env(user), user))})
+        env = self._env(user)
+        from odoo.addons.otm_b2b_marketing.models.otm_b2b_day_trip import CHECKOUT_KM_PARAM, km_flag
+        return self._ok({'trip': self._trip_dict(self._open_trip(env, user)),
+                         'checkout_km_on': km_flag(env, CHECKOUT_KM_PARAM)})
 
     @http.route('/otm_b2b/mobile/trip/start', type='http', auth='public', methods=['POST'], csrf=False)
     def mobile_trip_start(self, **kw):

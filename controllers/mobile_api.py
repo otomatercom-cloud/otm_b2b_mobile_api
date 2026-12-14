@@ -574,6 +574,23 @@ class OtmB2bMobileApi(http.Controller):
             } for l in trip.line_ids.sorted(key=lambda r: (r.sequence, r.id))],
         }
 
+    @staticmethod
+    def _leg_input(trip, body):
+        """Meter reading OR manual km (meter not working). Returns (vals, error)."""
+        def _f(key):
+            try:
+                return float(body.get(key))
+            except (TypeError, ValueError):
+                return None
+        mode = 'km' if body.get('entry_mode') == 'km' else 'meter'
+        meter, km = _f('meter_reading'), _f('manual_km')
+        err = trip._leg_error(mode, meter, km)
+        if err:
+            return None, err
+        if mode == 'km':
+            return {'entry_mode': 'km', 'manual_km': km}, None
+        return {'entry_mode': 'meter', 'meter_reading': meter}, None
+
     def _open_trip(self, env, user):
         return env['otm.b2b.day.trip'].search(
             [('user_id', '=', user.id), ('state', '=', 'in_progress')], limit=1)
@@ -597,10 +614,13 @@ class OtmB2bMobileApi(http.Controller):
         env = self._env(user)
         if self._open_trip(env, user):
             return self._err('You already have a trip in progress.')
-        try:
-            meter = float(body.get('start_meter'))
-        except (TypeError, ValueError):
-            return self._err('Enter the starting meter reading.')
+        if body.get('no_meter'):
+            meter = 0.0  # meter not working: KM is entered directly at every stop
+        else:
+            try:
+                meter = float(body.get('start_meter'))
+            except (TypeError, ValueError):
+                return self._err('Enter the starting meter reading.')
         if meter < 0:
             return self._err('Invalid meter reading.')
         trip = env['otm.b2b.day.trip'].create({'user_id': user.id, 'start_meter': meter})
@@ -616,12 +636,10 @@ class OtmB2bMobileApi(http.Controller):
         trip = self._open_trip(env, user)
         if not trip:
             return self._err('No trip in progress.')
-        try:
-            meter = float(body.get('meter_reading'))
-        except (TypeError, ValueError):
-            return self._err('Enter the meter reading.')
-        vals = {'entry_mode': 'meter', 'meter_reading': meter,
-                'location_name': (body.get('location_name') or '').strip()}
+        leg, err = self._leg_input(trip, body)
+        if err:
+            return self._err(err)
+        vals = dict(leg, location_name=(body.get('location_name') or '').strip())
         plan_id = int(body.get('plan_id') or 0)
         if plan_id:
             plan = env['otm.b2b.visit.plan'].browse(plan_id)
@@ -644,11 +662,10 @@ class OtmB2bMobileApi(http.Controller):
         trip = self._open_trip(env, user)
         if not trip:
             return self._err('No trip in progress.')
-        try:
-            meter = float(body.get('meter_reading'))
-        except (TypeError, ValueError):
-            return self._err('Enter the final meter reading.')
-        trip._finish({'entry_mode': 'meter', 'meter_reading': meter})
+        leg, err = self._leg_input(trip, body)
+        if err:
+            return self._err(err)
+        trip._finish(leg)
         return self._ok({'trip': self._trip_dict(trip)})
 
     # ---------------------------------------------------------------

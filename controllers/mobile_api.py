@@ -560,6 +560,8 @@ class OtmB2bMobileApi(http.Controller):
             'id': trip.id,
             'name': trip.name,
             'state': trip.state,
+            'vehicle': trip.vehicle_type_id.name or '',
+            'rate_per_km': trip.rate_per_km,
             'start_meter': trip.start_meter,
             'end_meter': trip.end_meter,
             'checkout_km_on': trip._km_flag('otm_b2b_marketing.enable_checkout_km_entry'),
@@ -603,7 +605,9 @@ class OtmB2bMobileApi(http.Controller):
         env = self._env(user)
         from odoo.addons.otm_b2b_marketing.models.otm_b2b_day_trip import CHECKOUT_KM_PARAM, km_flag
         return self._ok({'trip': self._trip_dict(self._open_trip(env, user)),
-                         'checkout_km_on': km_flag(env, CHECKOUT_KM_PARAM)})
+                         'checkout_km_on': km_flag(env, CHECKOUT_KM_PARAM),
+                         'vehicle_types': [{'id': v.id, 'name': v.name, 'rate_per_km': v.rate_per_km}
+                                           for v in env['otm.b2b.vehicle.type'].search([])]})
 
     @http.route('/otm_b2b/mobile/trip/start', type='http', auth='public', methods=['POST'], csrf=False)
     def mobile_trip_start(self, **kw):
@@ -623,7 +627,16 @@ class OtmB2bMobileApi(http.Controller):
                 return self._err('Enter the starting meter reading.')
         if meter < 0:
             return self._err('Invalid meter reading.')
-        trip = env['otm.b2b.day.trip'].create({'user_id': user.id, 'start_meter': meter})
+        vals = {'user_id': user.id, 'start_meter': meter}
+        try:
+            vehicle = env['otm.b2b.vehicle.type'].browse(int(body.get('vehicle_type_id') or 0)).exists()
+        except (TypeError, ValueError):
+            vehicle = env['otm.b2b.vehicle.type']
+        if not vehicle and env['otm.b2b.vehicle.type'].search_count([]):
+            return self._err('Choose the vehicle (Bike / Car).')
+        if vehicle:
+            vals['vehicle_type_id'] = vehicle.id
+        trip = env['otm.b2b.day.trip'].create(vals)
         return self._ok({'trip': self._trip_dict(trip)})
 
     @http.route('/otm_b2b/mobile/trip/stop', type='http', auth='public', methods=['POST'], csrf=False)

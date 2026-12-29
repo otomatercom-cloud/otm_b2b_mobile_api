@@ -745,23 +745,27 @@ class OtmB2bMobileApi(http.Controller):
         env = self._env(user)
         Trip = env['otm.b2b.day.trip']
         today = fields.Date.context_today(Trip)
-        from odoo.addons.otm_b2b_marketing.models.otm_b2b_day_trip import MANUAL_KM_PARAM, km_flag
         if not km_flag(env, MANUAL_KM_PARAM):
             return self._err('Manual KM entry is switched off. Use the Trip screen with meter readings.')
+        # home_km = the LAST LEG (to home/office) only; the total is computed here.
+        # total_km (legacy) = whole day's total.
         try:
-            km = float(body.get('total_km'))
+            home_km = float(body['home_km']) if body.get('home_km') not in (None, '') else None
+            km = float(body['total_km']) if body.get('total_km') not in (None, '') else None
         except (TypeError, ValueError):
-            return self._err("Enter today's total KM.")
-        if km < 0:
-            return self._err("Enter today's total KM.")
+            return self._err('Enter the KM for the last leg.')
+        if home_km is None and km is None:
+            return self._err('Enter the KM from the last college to your home / office.')
+        if (home_km is not None and home_km < 0) or (km is not None and km < 0):
+            return self._err('KM cannot be negative.')
         trip = self._open_trip(env, user)
         if trip and trip.start_meter and trip.line_ids.filtered(lambda l: l.km):
             return self._err('This trip uses meter readings. Use Return Home & Finish Day on the Trip screen.')
         if not trip:
             if Trip.search_count([('user_id', '=', user.id), ('trip_date', '=', today)]):
                 return self._err("Today's trip is already concluded.")
-            if km <= 0:
-                return self._err("Enter today's total KM.")
+            if (home_km if home_km is not None else km) <= 0:
+                return self._err('Enter the KM travelled today.')
         vtypes = env['otm.b2b.vehicle.type']
         try:
             vehicle = vtypes.browse(int(body.get('vehicle_type_id') or 0)).exists()
@@ -786,7 +790,7 @@ class OtmB2bMobileApi(http.Controller):
             elif vehicle and trip.vehicle_type_id != vehicle:
                 trip.write({'vehicle_type_id': vehicle.id})
             # km = day's TOTAL; what is already recorded is not counted twice
-            remaining = km - trip.total_km
+            remaining = home_km if home_km is not None else km - trip.total_km
             if remaining < 0:
                 return self._err("Total KM (%.1f) is less than the %.1f KM already recorded today."
                                  % (km, trip.total_km))

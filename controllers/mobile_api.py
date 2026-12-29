@@ -567,6 +567,7 @@ class OtmB2bMobileApi(http.Controller):
             'checkout_km_on': trip._km_flag('otm_b2b_marketing.enable_checkout_km_entry'),
             'manual_km_on': trip._km_flag('otm_b2b_marketing.allow_manual_km'),
             'total_km': trip.total_km,
+            'amount': trip.amount,
             'stop_count': trip.stop_count,
             'lines': [{
                 'type': l.line_type,
@@ -596,6 +597,159 @@ class OtmB2bMobileApi(http.Controller):
     def _open_trip(self, env, user):
         return env['otm.b2b.day.trip'].search(
             [('user_id', '=', user.id), ('state', '=', 'in_progress')], limit=1)
+
+    @http.route('/otm_b2b/mobile/home', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_home(self, **kw):
+        """Everything the app's home dashboard needs about TODAY in one call."""
+        import pytz
+        from datetime import datetime, time as dtime, timedelta
+        user = self._user(kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        tz = pytz.timezone(user.tz or 'Asia/Kolkata')
+        now_local = datetime.now(pytz.utc).astimezone(tz)
+        d0 = tz.localize(datetime.combine(now_local.date(), dtime.min))
+        start = d0.astimezone(pytz.utc).replace(tzinfo=None)
+        end = start + timedelta(days=1)
+        today = now_local.date()
+
+        Rec = env['otm.b2b.visit.record']
+        base = [('user_id', '=', user.id)]
+        ins = Rec.search(base + [('checkin_time', '>=', start), ('checkin_time', '<', end)])
+        outs = Rec.search(base + [('checkout_time', '>=', start), ('checkout_time', '<', end)])
+        open_now = Rec.search(base + [('checkin_time', '!=', False), ('checkout_time', '=', False)],
+                              order='checkin_time desc', limit=5)
+        field_secs = sum((r.checkout_time - r.checkin_time).total_seconds()
+                         for r in outs if r.checkin_time and r.checkout_time and r.checkout_time > r.checkin_time)
+        Plan = env['otm.b2b.visit.plan']
+        plans = Plan.search([('user_id', '=', user.id), ('visit_date', '=', today), ('state', '!=', 'cancelled')])
+        Trip = env['otm.b2b.day.trip']
+        trips = Trip.search([('user_id', '=', user.id)])
+        t_today = trips.filtered(lambda t: t.trip_date == today)
+        t_month = trips.filtered(lambda t: t.trip_date and t.trip_date >= today.replace(day=1))
+        wallet = env['otm.b2b.km.wallet.txn']._balance(user)
+        hour = now_local.hour
+        return self._ok({
+            'name': user.name,
+            'greeting': 'Good morning' if hour < 12 else 'Good afternoon' if hour < 17 else 'Good evening',
+            'date': now_local.strftime('%A, %d %b %Y'),
+            'today': {
+                'planned': len(plans),
+                'completed': len(plans.filtered(lambda p: p.state == 'completed')),
+                'checkins': len(ins),
+                'checkouts': len(outs),
+                'pending_checkout': len(open_now),
+                'pending_names': [r.institution_id.name for r in open_now],
+                'field_minutes': int(field_secs // 60),
+                'km': round(sum(t_today.mapped('total_km')), 1),
+                'amount': round(sum(t_today.mapped('amount')), 2),
+                'trip_state': t_today[:1].state or ('in_progress' if trips.filtered(
+                    lambda t: t.state == 'in_progress') else ''),
+            },
+            'month': {'km': round(sum(t_month.mapped('total_km')), 1),
+                      'amount': round(sum(t_month.mapped('amount')), 2)},
+            'wallet_balance': round(wallet, 2),
+            'pending_amount': round(sum(trips.filtered(lambda t: t.state == 'completed').mapped('amount')), 2),
+        })
+
+    @http.route('/otm_b2b/mobile/wallet', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_wallet(self, **kw):
+        user = self._user(kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        Txn = env['otm.b2b.km.wallet.txn']
+        txns = Txn.search([('user_id', '=', user.id)], limit=100)
+        all_t = Txn.search([('user_id', '=', user.id)])
+        credited = sum(all_t.filtered(lambda t: t.txn_type == 'credit').mapped('amount'))
+        paid = sum(all_t.filtered(lambda t: t.txn_type == 'payout').mapped('amount'))
+        reversed_ = sum(all_t.filtered(lambda t: t.txn_type == 'reversal').mapped('amount'))
+        pending = sum(env['otm.b2b.day.trip'].search(
+            [('user_id', '=', user.id), ('state', '=', 'completed')]).mapped('amount'))
+        return self._ok({
+            'balance': round(Txn._balance(user), 2),
+            'credited': round(credited - reversed_, 2),
+            'paid': round(paid, 2),
+            'pending_approval': round(pending, 2),
+            'transactions': [{
+                'date': fields.Datetime.to_string(t.date), 'type': t.txn_type, 'amount': t.amount,
+                'signed': t.signed_amount, 'note': t.note or '', 'reference': t.reference or '',
+                'reversed': t.reversed,
+            } for t in txns],
+        })
+
+    @http.route('/otm_b2b/mobile/travel/summary', type='http', auth='public', methods=['GET'], csrf=False)
+    def mobile_travel_summary(self, **kw):
+        """Own KM and travel amount: today / this month / all time (+ approved vs pending)."""
+        user = self._user(kw)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        Trip = env['otm.b2b.day.trip']
+        today = fields.Date.context_today(Trip)
+        trips = Trip.search([('user_id', '=', user.id)])
+
+        def agg(recs):
+            return {'km': round(sum(recs.mapped('total_km')), 1), 'amount': round(sum(recs.mapped('amount')), 2),
+                    'visits': sum(recs.mapped('visit_count'))}
+        month_start = today.replace(day=1)
+        return self._ok({
+            'today': agg(trips.filtered(lambda t: t.trip_date == today)),
+            'month': agg(trips.filtered(lambda t: t.trip_date and t.trip_date >= month_start)),
+            'total': agg(trips),
+            'approved_amount': round(sum(trips.filtered(lambda t: t.state == 'approved').mapped('amount')), 2),
+            'pending_amount': round(sum(trips.filtered(lambda t: t.state == 'completed').mapped('amount')), 2),
+            'open_trip': bool(trips.filtered(lambda t: t.state == 'in_progress')),
+        })
+
+    @http.route('/otm_b2b/mobile/trip/quick_finish', type='http', auth='public', methods=['POST'], csrf=False)
+    def mobile_trip_quick_finish(self, **kw):
+        """Conclude the day when no trip was started: enter today's total KM
+        (+ vehicle). Creates a trip, counts today's completed visits and
+        completes it in one step. Amount = KM x vehicle rate; approval stays manual."""
+        body = self._body()
+        user = self._user(body)
+        if not user:
+            return self._err('Invalid or expired token', status=401)
+        env = self._env(user)
+        Trip = env['otm.b2b.day.trip']
+        if self._open_trip(env, user):
+            return self._err('A trip is in progress. Use Return Home & Finish Day on the Trip screen.')
+        today = fields.Date.context_today(Trip)
+        if Trip.search_count([('user_id', '=', user.id), ('trip_date', '=', today)]):
+            return self._err("Today's trip already exists. Open the Trip screen.")
+        try:
+            km = float(body.get('total_km'))
+        except (TypeError, ValueError):
+            return self._err("Enter today's total KM.")
+        if km <= 0:
+            return self._err("Enter today's total KM.")
+        vtypes = env['otm.b2b.vehicle.type']
+        try:
+            vehicle = vtypes.browse(int(body.get('vehicle_type_id') or 0)).exists()
+        except (TypeError, ValueError):
+            vehicle = vtypes
+        if not vehicle and vtypes.search_count([]):
+            return self._err('Choose the vehicle (Bike / Car).')
+        vals = {'user_id': user.id, 'start_meter': 0.0}
+        if vehicle:
+            vals['vehicle_type_id'] = vehicle.id
+        from odoo.addons.otm_b2b_marketing.models.otm_b2b_day_trip import MANUAL_KM_PARAM, km_flag
+        if not km_flag(env, MANUAL_KM_PARAM):
+            return self._err('Manual KM entry is switched off. Use the Trip screen with meter readings.')
+        with env.cr.savepoint():
+            trip = Trip.create(vals)
+            # today's completed visits count towards the day's total
+            plans = env['otm.b2b.visit.plan'].search([
+                ('user_id', '=', user.id), ('visit_date', '=', today), ('state', '=', 'completed')])
+            for plan in plans:
+                trip._log('checkout', visit_plan_id=plan.id, institution_id=plan.institution_id.id,
+                          visit_record_id=plan.visit_record_id.id or False, source='mobile_app',
+                          submitted_by_id=user.id, note='Day concluded from app')
+            trip._finish({'entry_mode': 'km', 'manual_km': km, 'source': 'mobile_app',
+                          'submitted_by_id': user.id, 'location_name': 'Day concluded'})
+        return self._ok({'trip': self._trip_dict(trip)})
 
     @http.route('/otm_b2b/mobile/trip/current', type='http', auth='public', methods=['GET'], csrf=False)
     def mobile_trip_current(self, **kw):

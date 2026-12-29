@@ -320,6 +320,11 @@ class OtmB2bMobileApi(http.Controller):
             plan.action_check_in(latitude=lat, longitude=lng, visit_purpose=purpose)
             plan.visit_record_id.write({'checkin_photo': photo})
         visit = plan.visit_record_id
+        try:
+            with env.cr.savepoint():
+                self._open_trip(env, user, create=True)   # today's trip appears in Odoo at once
+        except Exception:
+            _logger.exception('otm_b2b_mobile_api: auto day trip failed')
         return self._ok({
             'visit_record_id': visit.id,
             'visit_purpose': visit.visit_purpose or purpose,
@@ -355,7 +360,7 @@ class OtmB2bMobileApi(http.Controller):
             # Also record the college check-out on the executive's open day
             # trip (audit log + optional KM) so Odoo shows it. Never blocks.
             with env.cr.savepoint():
-                trip = self._open_trip(env, user)
+                trip = self._open_trip(env, user, create=True)
                 plan = visit.visit_plan_id
 
                 def _f(key):
@@ -363,22 +368,13 @@ class OtmB2bMobileApi(http.Controller):
                         return float(body.get(key))
                     except (TypeError, ValueError):
                         return None
-                # No trip running but the executive typed KM at check-out:
-                # open today's trip automatically (no-meter mode) so the KM
-                # is never lost. Needs checkout-KM + manual-KM settings ON.
-                if (not trip and plan and body.get('entry_mode') == 'km'
-                        and (_f('manual_km') or 0) > 0
-                        and km_flag(env, CHECKOUT_KM_PARAM) and km_flag(env, MANUAL_KM_PARAM)):
-                    Vehicle = env['otm.b2b.vehicle.type']
-                    vehicle = Vehicle.browse(int(body.get('vehicle_type_id') or 0)).exists()
-                    if not vehicle:
-                        last = env['otm.b2b.day.trip'].search(
-                            [('user_id', '=', user.id), ('vehicle_type_id', '!=', False)], limit=1)
-                        vehicle = last.vehicle_type_id or Vehicle.search([], limit=1)
-                    vals = {'user_id': user.id, 'start_meter': 0.0}
-                    if vehicle:
-                        vals['vehicle_type_id'] = vehicle.id
-                    trip = env['otm.b2b.day.trip'].create(vals)
+                # vehicle chosen in the app dialog applies to an auto-created, still-empty trip
+                try:
+                    vid = int(body.get('vehicle_type_id') or 0)
+                except (TypeError, ValueError):
+                    vid = 0
+                if trip and vid and trip.state == 'in_progress' and trip.vehicle_type_id.id != vid:
+                    trip.write({'vehicle_type_id': vid})   # rate follows the vehicle chosen at check-out
                 if trip and plan:
                     mode = 'km' if body.get('entry_mode') == 'km' else 'meter'
                     res = trip._college_checkout(
@@ -577,6 +573,7 @@ class OtmB2bMobileApi(http.Controller):
             'name': trip.name,
             'state': trip.state,
             'vehicle': trip.vehicle_type_id.name or '',
+            'vehicle_type_id': trip.vehicle_type_id.id or False,
             'rate_per_km': trip.rate_per_km,
             'start_meter': trip.start_meter,
             'end_meter': trip.end_meter,
@@ -610,9 +607,24 @@ class OtmB2bMobileApi(http.Controller):
             return {'entry_mode': 'km', 'manual_km': km}, None
         return {'entry_mode': 'meter', 'meter_reading': meter}, None
 
-    def _open_trip(self, env, user):
-        return env['otm.b2b.day.trip'].search(
-            [('user_id', '=', user.id), ('state', '=', 'in_progress')], limit=1)
+    def _open_trip(self, env, user, create=False):
+        """Today's running trip. Trips left open from earlier days are closed
+        first (they must never swallow today's visits). With create=True a
+        trip is opened automatically (manual-KM mode) - no 'Start Day' needed."""
+        Trip = env['otm.b2b.day.trip']
+        Trip._auto_close_stale(user)
+        trip = Trip.search([('user_id', '=', user.id), ('state', '=', 'in_progress')], limit=1)
+        if trip or not create:
+            return trip
+        if not (km_flag(env, CHECKOUT_KM_PARAM) and km_flag(env, MANUAL_KM_PARAM)):
+            return trip
+        Vehicle = env['otm.b2b.vehicle.type']
+        last = Trip.search([('user_id', '=', user.id), ('vehicle_type_id', '!=', False)], limit=1)
+        vehicle = last.vehicle_type_id or Vehicle.search([], limit=1)
+        vals = {'user_id': user.id, 'start_meter': 0.0}
+        if vehicle:
+            vals['vehicle_type_id'] = vehicle.id
+        return Trip.create(vals)
 
     @http.route('/otm_b2b/mobile/home', type='http', auth='public', methods=['GET'], csrf=False)
     def mobile_home(self, **kw):
@@ -732,40 +744,53 @@ class OtmB2bMobileApi(http.Controller):
             return self._err('Invalid or expired token', status=401)
         env = self._env(user)
         Trip = env['otm.b2b.day.trip']
-        if self._open_trip(env, user):
-            return self._err('A trip is in progress. Use Return Home & Finish Day on the Trip screen.')
         today = fields.Date.context_today(Trip)
-        if Trip.search_count([('user_id', '=', user.id), ('trip_date', '=', today)]):
-            return self._err("Today's trip already exists. Open the Trip screen.")
+        from odoo.addons.otm_b2b_marketing.models.otm_b2b_day_trip import MANUAL_KM_PARAM, km_flag
+        if not km_flag(env, MANUAL_KM_PARAM):
+            return self._err('Manual KM entry is switched off. Use the Trip screen with meter readings.')
         try:
             km = float(body.get('total_km'))
         except (TypeError, ValueError):
             return self._err("Enter today's total KM.")
-        if km <= 0:
+        if km < 0:
             return self._err("Enter today's total KM.")
+        trip = self._open_trip(env, user)
+        if trip and trip.start_meter and trip.line_ids.filtered(lambda l: l.km):
+            return self._err('This trip uses meter readings. Use Return Home & Finish Day on the Trip screen.')
+        if not trip:
+            if Trip.search_count([('user_id', '=', user.id), ('trip_date', '=', today)]):
+                return self._err("Today's trip is already concluded.")
+            if km <= 0:
+                return self._err("Enter today's total KM.")
         vtypes = env['otm.b2b.vehicle.type']
         try:
             vehicle = vtypes.browse(int(body.get('vehicle_type_id') or 0)).exists()
         except (TypeError, ValueError):
             vehicle = vtypes
+        if not vehicle and trip:
+            vehicle = trip.vehicle_type_id
         if not vehicle and vtypes.search_count([]):
             return self._err('Choose the vehicle (Bike / Car).')
-        vals = {'user_id': user.id, 'start_meter': 0.0}
-        if vehicle:
-            vals['vehicle_type_id'] = vehicle.id
-        from odoo.addons.otm_b2b_marketing.models.otm_b2b_day_trip import MANUAL_KM_PARAM, km_flag
-        if not km_flag(env, MANUAL_KM_PARAM):
-            return self._err('Manual KM entry is switched off. Use the Trip screen with meter readings.')
         with env.cr.savepoint():
-            trip = Trip.create(vals)
-            # today's completed visits count towards the day's total
-            plans = env['otm.b2b.visit.plan'].search([
-                ('user_id', '=', user.id), ('visit_date', '=', today), ('state', '=', 'completed')])
-            for plan in plans:
-                trip._log('checkout', visit_plan_id=plan.id, institution_id=plan.institution_id.id,
-                          visit_record_id=plan.visit_record_id.id or False, source='mobile_app',
-                          submitted_by_id=user.id, note='Day concluded from app')
-            trip._finish({'entry_mode': 'km', 'manual_km': km, 'source': 'mobile_app',
+            if not trip:
+                vals = {'user_id': user.id, 'start_meter': 0.0}
+                if vehicle:
+                    vals['vehicle_type_id'] = vehicle.id
+                trip = Trip.create(vals)
+                plans = env['otm.b2b.visit.plan'].search([
+                    ('user_id', '=', user.id), ('visit_date', '=', today), ('state', '=', 'completed')])
+                for plan in plans:
+                    trip._log('checkout', visit_plan_id=plan.id, institution_id=plan.institution_id.id,
+                              visit_record_id=plan.visit_record_id.id or False, source='mobile_app',
+                              submitted_by_id=user.id, note='Day concluded from app')
+            elif vehicle and trip.vehicle_type_id != vehicle:
+                trip.write({'vehicle_type_id': vehicle.id})
+            # km = day's TOTAL; what is already recorded is not counted twice
+            remaining = km - trip.total_km
+            if remaining < 0:
+                return self._err("Total KM (%.1f) is less than the %.1f KM already recorded today."
+                                 % (km, trip.total_km))
+            trip._finish({'entry_mode': 'km', 'manual_km': remaining, 'source': 'mobile_app',
                           'submitted_by_id': user.id, 'location_name': 'Day concluded'})
         return self._ok({'trip': self._trip_dict(trip)})
 
@@ -788,7 +813,9 @@ class OtmB2bMobileApi(http.Controller):
         if not user:
             return self._err('Invalid or expired token', status=401)
         env = self._env(user)
-        if self._open_trip(env, user):
+        existing = self._open_trip(env, user)
+        auto_empty = existing and not existing.start_meter and not existing.line_ids.filtered(lambda l: l.km)
+        if existing and not auto_empty:
             return self._err('You already have a trip in progress.')
         if body.get('no_meter'):
             meter = 0.0  # meter not working: KM is entered directly at every stop
@@ -808,7 +835,11 @@ class OtmB2bMobileApi(http.Controller):
             return self._err('Choose the vehicle (Bike / Car).')
         if vehicle:
             vals['vehicle_type_id'] = vehicle.id
-        trip = env['otm.b2b.day.trip'].create(vals)
+        if auto_empty:
+            existing.write(vals)       # turn the auto-created trip into the meter trip
+            trip = existing
+        else:
+            trip = env['otm.b2b.day.trip'].create(vals)
         return self._ok({'trip': self._trip_dict(trip)})
 
     @http.route('/otm_b2b/mobile/trip/stop', type='http', auth='public', methods=['POST'], csrf=False)

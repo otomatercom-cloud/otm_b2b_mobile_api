@@ -650,6 +650,8 @@ class OtmB2bMobileApi(http.Controller):
             'month': {'km': round(sum(t_month.mapped('total_km')), 1),
                       'amount': round(sum(t_month.mapped('amount')), 2)},
             'wallet_balance': round(wallet, 2),
+            'wallet_paid': round(sum(env['otm.b2b.km.wallet.txn'].search(
+                [('user_id', '=', user.id), ('txn_type', '=', 'payout')]).mapped('amount')), 2),
             'pending_amount': round(sum(trips.filtered(lambda t: t.state == 'completed').mapped('amount')), 2),
         })
 

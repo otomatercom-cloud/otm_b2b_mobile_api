@@ -15,6 +15,8 @@ import time
 
 from odoo import fields, http
 from odoo.http import request
+from odoo.addons.otm_b2b_marketing.models.otm_b2b_day_trip import (
+    km_flag, CHECKOUT_KM_PARAM, MANUAL_KM_PARAM)
 
 _logger = logging.getLogger(__name__)
 
@@ -45,11 +47,7 @@ class OtmB2bMobileApi(http.Controller):
         token = request.httprequest.headers.get('X-Mobile-Token') or body.get('token')
         if not token:
             return None
-        rec = request.env['otm.b2b.mobile.token'].sudo().search([('token', '=', token)], limit=1)
-        if not rec:
-            return None
-        rec.write({'last_used': fields.Datetime.now()})
-        return rec.user_id
+        return request.env['otm.b2b.mobile.token'].sudo()._lookup(str(token))
 
     def _env(self, user):
         """A real env for this user - so ir.rule scoping applies normally."""
@@ -139,6 +137,7 @@ class OtmB2bMobileApi(http.Controller):
 
         user = request.env['res.users'].sudo().browse(uid)
         Token = request.env['otm.b2b.mobile.token'].sudo()
+        Token._enforce_cap(user)
         token = Token._generate_token()
         Token.create({
             'user_id': user.id,
@@ -358,12 +357,29 @@ class OtmB2bMobileApi(http.Controller):
             with env.cr.savepoint():
                 trip = self._open_trip(env, user)
                 plan = visit.visit_plan_id
+
+                def _f(key):
+                    try:
+                        return float(body.get(key))
+                    except (TypeError, ValueError):
+                        return None
+                # No trip running but the executive typed KM at check-out:
+                # open today's trip automatically (no-meter mode) so the KM
+                # is never lost. Needs checkout-KM + manual-KM settings ON.
+                if (not trip and plan and body.get('entry_mode') == 'km'
+                        and (_f('manual_km') or 0) > 0
+                        and km_flag(env, CHECKOUT_KM_PARAM) and km_flag(env, MANUAL_KM_PARAM)):
+                    Vehicle = env['otm.b2b.vehicle.type']
+                    vehicle = Vehicle.browse(int(body.get('vehicle_type_id') or 0)).exists()
+                    if not vehicle:
+                        last = env['otm.b2b.day.trip'].search(
+                            [('user_id', '=', user.id), ('vehicle_type_id', '!=', False)], limit=1)
+                        vehicle = last.vehicle_type_id or Vehicle.search([], limit=1)
+                    vals = {'user_id': user.id, 'start_meter': 0.0}
+                    if vehicle:
+                        vals['vehicle_type_id'] = vehicle.id
+                    trip = env['otm.b2b.day.trip'].create(vals)
                 if trip and plan:
-                    def _f(key):
-                        try:
-                            return float(body.get(key))
-                        except (TypeError, ValueError):
-                            return None
                     mode = 'km' if body.get('entry_mode') == 'km' else 'meter'
                     res = trip._college_checkout(
                         plan, client_uuid=(str(body.get('client_uuid') or '')[:64] or None),

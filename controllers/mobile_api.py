@@ -316,9 +316,14 @@ class OtmB2bMobileApi(http.Controller):
         photo = self._decode_photo(body.get('photo'))
         if not photo:
             return self._err('A live check-in photo is required.')
+        ev, ev_err = self._event_time(body)
+        if ev_err:
+            return self._err(ev_err)
         if not plan.visit_record_id:
             plan.action_check_in(latitude=lat, longitude=lng, visit_purpose=purpose)
             plan.visit_record_id.write({'checkin_photo': photo})
+            if ev:   # saved offline: keep the real check-in time
+                plan.visit_record_id.write({'checkin_time': ev})
         visit = plan.visit_record_id
         try:
             with env.cr.savepoint():
@@ -340,8 +345,16 @@ class OtmB2bMobileApi(http.Controller):
             return self._err('Invalid or expired token', status=401)
         env = self._env(user)
         visit = env['otm.b2b.visit.record'].browse(int(body.get('visit_record_id') or 0))
-        if not visit.exists():
+        if not visit.exists() and body.get('plan_id'):
+            # saved offline before the check-in had reached the server: find it by plan
+            plan0 = env['otm.b2b.visit.plan'].browse(int(body['plan_id']))
+            if plan0.exists():
+                visit = plan0.visit_record_id
+        if not visit or not visit.exists():
             return self._err('Visit not found', status=404)
+        ev, ev_err = self._event_time(body)
+        if ev_err:
+            return self._err(ev_err)
         try:
             lat = float(body.get('latitude'))
             lng = float(body.get('longitude'))
@@ -349,14 +362,19 @@ class OtmB2bMobileApi(http.Controller):
             lat = lng = None
         if not visit.checkout_time:
             minutes = self._min_minutes(visit.visit_purpose or 'visit')
-            left = self._too_early(visit.checkin_time, minutes)
+            left = self._too_early(visit.checkin_time, minutes, now=ev)
             if left:
                 return self._err('Check-out is allowed after %d minutes. %d minute(s) left.' % (minutes, left))
         # Check-out must never be blocked by a missing GPS fix; location is
         # only mandatory at check-in.
-        visit.action_check_out(latitude=lat, longitude=lng)
+        visit.action_check_out(latitude=lat, longitude=lng, when=ev)
         km_info = {}
+        late = bool(ev) and fields.Date.context_today(visit, ev) < fields.Date.context_today(visit)
+        if late:
+            km_info = {'km_error': 'Synced after the day ended - KM was not added automatically. Ask your manager to correct the trip.'}
         try:
+            if late:
+                raise StopIteration
             # Also record the college check-out on the executive's open day
             # trip (audit log + optional KM) so Odoo shows it. Never blocks.
             with env.cr.savepoint():
@@ -382,6 +400,8 @@ class OtmB2bMobileApi(http.Controller):
                         latitude=lat, longitude=lng, accuracy=_f('accuracy'), source='mobile_app',
                         submitter=user, entry_mode=mode, meter_reading=_f('meter_reading'), manual_km=_f('manual_km'))
                     km_info = {'trip_id': trip.id, 'km_saved': res.get('km_saved'), 'km_error': res.get('km_error')}
+        except StopIteration:
+            pass
         except Exception:
             _logger.exception('otm_b2b_mobile_api: trip check-out log failed')
         return self._ok(dict(km_info, **{
@@ -426,14 +446,17 @@ class OtmB2bMobileApi(http.Controller):
             c = self._find_or_create_contact(env, visit.institution_id, nc.get('name'), nc.get('mobile'))
             contact_ids.append(c.id)
 
-        now = fields.Datetime.now()
+        ev, ev_err = self._event_time(body)
+        if ev_err:
+            return self._err(ev_err)
+        now = ev or fields.Datetime.now()
         vals = {
             'contact_ids': [(6, 0, list(set(contact_ids)))],
             'remarks': body.get('remarks') or '',
             'next_action': body.get('next_action') or '',
             'next_followup_date': body.get('next_followup_date') or False,
             'state': 'completed',
-            'checkout_time': now,
+            'checkout_time': visit.checkout_time or now,
         }
         if body.get('activity_type_id'):
             vals['marketing_activity_type_id'] = int(body['activity_type_id'])
@@ -463,11 +486,30 @@ class OtmB2bMobileApi(http.Controller):
             return default
 
     @staticmethod
-    def _too_early(checkin_time, minutes):
+    def _event_time(body):
+        """Original time of an entry saved offline on the phone (UTC). Returns
+        (datetime|None, error|None). Future times are clamped to now."""
+        from datetime import timedelta
+        raw = body.get('event_time')
+        if not raw:
+            return None, None
+        try:
+            dt = fields.Datetime.to_datetime(str(raw).replace('T', ' ').replace('Z', '')[:19])
+        except Exception:
+            return None, None
+        now = fields.Datetime.now()
+        if not dt or dt > now:
+            return now if dt else None, None
+        if now - dt > timedelta(days=7):
+            return None, 'This offline entry is older than 7 days. Please ask your manager to correct it in Odoo.'
+        return dt, None
+
+    @staticmethod
+    def _too_early(checkin_time, minutes, now=None):
         """Return remaining whole minutes (ceil) if check-out is too early, else 0."""
         if not checkin_time or minutes <= 0:
             return 0
-        elapsed = (fields.Datetime.now() - checkin_time).total_seconds()
+        elapsed = ((now or fields.Datetime.now()) - checkin_time).total_seconds()
         remaining = minutes * 60 - elapsed
         return int(-(-remaining // 60)) if remaining > 0 else 0
 
@@ -763,7 +805,8 @@ class OtmB2bMobileApi(http.Controller):
             return self._err('This trip uses meter readings. Use Return Home & Finish Day on the Trip screen.')
         if not trip:
             if Trip.search_count([('user_id', '=', user.id), ('trip_date', '=', today)]):
-                return self._err("Today's trip is already concluded.")
+                done = Trip.search([('user_id', '=', user.id), ('trip_date', '=', today)], limit=1)
+                return self._ok({'already': True, 'trip': self._trip_dict(done)})
             if (home_km if home_km is not None else km) <= 0:
                 return self._err('Enter the KM travelled today.')
         vtypes = env['otm.b2b.vehicle.type']
